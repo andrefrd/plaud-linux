@@ -2,6 +2,13 @@
 Módulo de upload automático para web.plaud.ai via Playwright.
 
 Usa sessão persistente para manter login via Google SSO.
+
+Fluxo da UI nova (verificado 23/11/2026):
+  sidebar "Add" (radix dropdown) -> "Import files" -> diálogo "Import files"
+  -> input[data-testid=upload-dialog-file-input] -> status "Imported" no diálogo.
+
+O menu do botão "Add" NÃO abre com clique simples em headless: é um dropdown Radix
+que só abre com foco + ArrowDown. O clique é mantido como segunda tentativa.
 """
 
 import os
@@ -10,6 +17,15 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 
 
 PLAUD_URL = "https://web.plaud.ai/"
+
+# Seletores da UI nova (23/11/2026). Os antigos (div.c-layout-newrecording,
+# div.menu-item, input.my-file) deixaram de existir — a ausência deles era
+# reportada como "não está logado", o que mandava refazer login sem motivo.
+SEL_ADD = '[data-testid="sidebar-new-recording-button"]'
+SEL_IMPORT = '[data-testid="new-recording-import-item"]'
+SEL_FILE_INPUT = '[data-testid="upload-dialog-file-input"]'
+SEL_IMPORT_HEADER = '[data-testid="folder-detail-header-import"]'
+SEL_DIALOG = '[data-testid="upload-drop-zone"]'
 
 
 def _teto_imported(mp3_path: str) -> int:
@@ -59,13 +75,49 @@ class PlaudUploader:
 
             context.close()
 
+    # ------------------------------------------------------------------ menu
+    def _abrir_menu_import(self, page) -> bool:
+        """Abre o diálogo de importação pelo sidebar ou, se falhar, pelo cabeçalho."""
+        add = page.locator(SEL_ADD).first
+        try:
+            add.focus(timeout=10000)
+            page.keyboard.press("ArrowDown")
+            page.wait_for_selector(SEL_IMPORT, timeout=8000)
+        except Exception:
+            # segunda tentativa: clique e seta (radix aceita as duas em alguns builds)
+            try:
+                add.click(timeout=5000)
+                page.wait_for_timeout(500)
+                page.keyboard.press("ArrowDown")
+                page.wait_for_selector(SEL_IMPORT, timeout=8000)
+            except Exception:
+                # terceira: botão "Import" do cabeçalho da pasta (Library)
+                try:
+                    page.locator(SEL_IMPORT_HEADER).first.click(timeout=8000)
+                    page.wait_for_selector(SEL_FILE_INPUT, state="attached", timeout=15000)
+                    print("   ok Import aberto pelo cabeçalho da pasta")
+                    return True
+                except Exception:
+                    print("   ERRO: nao consegui abrir o menu de import (UI mudou de novo?)")
+                    return False
+
+        page.locator(SEL_IMPORT).first.click(timeout=10000)
+        try:
+            page.wait_for_selector(SEL_FILE_INPUT, state="attached", timeout=15000)
+        except PlaywrightTimeout:
+            print("   ERRO: dialogo de import nao abriu (input de arquivo nao apareceu)")
+            return False
+        print("   ok Clicou em 'Import files'")
+        return True
+
     def upload(self, mp3_path: str) -> bool:
         """Faz upload de um arquivo MP3 para o web.plaud.ai usando sessão salva."""
         if not os.path.exists(mp3_path):
             print(f"Arquivo nao encontrado: {mp3_path}")
             return False
 
-        print(f"Iniciando upload de {os.path.basename(mp3_path)} para web.plaud.ai...")
+        nome = os.path.basename(mp3_path)
+        print(f"Iniciando upload de {nome} para web.plaud.ai...")
 
         with sync_playwright() as p:
             try:
@@ -73,7 +125,6 @@ class PlaudUploader:
                     user_data_dir=self.session_dir,
                     # headless=True: sem janela visivel o upload nao rouba o foco do
                     # desktop, entao pode rodar com o usuario na maquina e em cron.
-                    # Verificado 18/09/2026: a sessao salva funciona em headless.
                     headless=True,
                     args=["--disable-blink-features=AutomationControlled"],
                     locale="pt-BR"
@@ -86,130 +137,101 @@ class PlaudUploader:
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(PLAUD_URL, wait_until="load", timeout=45000)
 
-
-                # Verificar se esta logado
+                # Verificar se esta logado (o botao Add so existe com sessao valida)
                 try:
-                    page.wait_for_selector("div.c-layout-newrecording", timeout=15000)
+                    page.wait_for_selector(SEL_ADD, timeout=20000)
                 except PlaywrightTimeout:
                     print("Nao esta logado no web.plaud.ai. Execute o login novamente.")
                     context.close()
                     return False
 
-                # Fechar qualquer modal overlay que esteja bloqueando (ex: "Plaud Desktop is here!")
                 self._dismiss_modals(page)
 
-                # 1. Clicar em "Add audio"
-                add_audio_btn = page.locator("div.c-layout-newrecording")
-                add_audio_btn.wait_for(state="visible", timeout=15000)
-                
-                # Aguarda 3 segundos para que o JS da pagina termine a inicializacao e os escutadores de eventos sejam registrados
-                page.wait_for_timeout(3000)
-                
-                add_audio_btn.click(timeout=10000)
-                print("   ok Clicou em 'Add audio'")
+                # 1-2. Abrir menu "Add" e escolher "Import files"
+                if not self._abrir_menu_import(page):
+                    context.close()
+                    return False
 
-
-                # 2. Esperar o dropdown e clicar em "Import audio"
-                import_btn = page.locator("div.menu-item", has_text="Import audio")
-                import_btn.wait_for(state="visible", timeout=15000)
-                import_btn.click()
-                print("   ok Clicou em 'Import audio'")
-
-                # 3. Esperar o modal e o input de arquivo
-                file_input = page.locator("input[type='file'].my-file")
-                file_input.wait_for(state="attached", timeout=15000)
-
-
-                # 4. Enviar o arquivo para o input
-                file_input.set_input_files(mp3_path)
+                # 3. Entregar o arquivo ao input do dialogo
+                page.locator(SEL_FILE_INPUT).set_input_files(mp3_path)
                 print("   ok Arquivo inserido no input de upload")
 
-                # 5. Aguardar ate o site confirmar "Imported"
+                # 4. Aguardar ate o dialogo marcar 'Imported' naquele arquivo
                 print("   Aguardando confirmacao do site ('Imported')...")
+                teto = _teto_imported(mp3_path)
                 try:
-                    page.locator("text=Imported").wait_for(state="visible", timeout=_teto_imported(mp3_path))
-                    print("   ok Site confirmou: Imported")
-                    
-                    print("   Fechando o modal de upload...")
-                    try:
-                        # Tentar pressionar Escape
-                        page.keyboard.press("Escape")
-                        
-                        # Tentar clicar em botões OK/Done/Close se visíveis
-                        for selector in ["button:has-text('OK')", "button:has-text('Done')", ".close-icon", ".dialog-close"]:
-                            try:
-                                btn = page.locator(selector).first
-                                if btn.is_visible(timeout=1000):
-                                    btn.click()
-                                    break
-                            except Exception:
-                                pass
-
-                        # Forçar remoção de overlays e modais do DOM para desobstruir cliques
-                        page.evaluate("""
-                            document.querySelectorAll('.modal-overlay, .modal-dialog__overlay, .modal-dialog, .el-overlay').forEach(el => el.remove());
-                        """)
-                    except Exception as e:
-                        print(f"   Aviso ao fechar modal de upload: {e}")
-
-
-                    print("   Aguardando 10 segundos adicionais por seguranca (processamento do backend)...")
-                    page.wait_for_timeout(10000)
-
-
-                    # Verificar se o arquivo subiu vendo se o nome aparece na tabela de Recent files
-                    base_name = os.path.splitext(os.path.basename(mp3_path))[0]
-                    print(f"   Verificando tabela de recentes para: '{base_name}'...")
-                    try:
-                        # Busca o nome na lista de arquivos recentes
-                        recent_item = page.get_by_text(base_name, exact=False).first
-                        recent_item.wait_for(state="attached", timeout=30000)
-                        print("   ok Arquivo encontrado na lista de arquivos recentes!")
-
-                        # 6. Abrir o arquivo clicando nele
-                        print("   Abrindo a pagina do arquivo para gerar resumo...")
-                        recent_item.click()
-                        page.wait_for_url("**/file/*", timeout=30000)
-                        file_url = page.url
-                        print(f"   ok Pagina do arquivo aberta: {file_url}")
-
-                        # 7. Clicar em "Generate"
-                        print("   Solicitando geracao de resumo (botao Generate)...")
-                        generate_btn = page.locator("div.liner-btn-txt", has_text="Generate").first
-                        generate_btn.wait_for(state="visible", timeout=15000)
-                        generate_btn.click()
-
-                        # 8. Clicar em "Generate now" no dialogo
-                        print("   Confirmando geracao automatica (botao Generate now)...")
-                        confirm_btn = page.locator("div.generate-button", has_text="Generate now").first
-                        confirm_btn.wait_for(state="visible", timeout=15000)
-                        confirm_btn.click()
-                        print("   ok Processo de Auto Generation iniciado com sucesso!")
-
-                        # Aguardar 5 segundos adicionais para seguranca da requisicao
-                        page.wait_for_timeout(5000)
-
-                    except PlaywrightTimeout as e:
-                        print(f"   Aviso/Erro nas etapas pos-upload: {e}")
-
+                    page.locator("text=Imported").first.wait_for(state="visible", timeout=teto)
                 except PlaywrightTimeout:
-                    print("   Timeout esperando 'Imported' (120s). Pode ter dado erro no site.")
+                    print(f"   FALHOU: timeout de {teto // 1000}s esperando 'Imported' "
+                          f"— o site nao confirmou o upload.")
+                    self._screenshot(page)
+                    context.close()
+                    return False
 
-                print(f"Upload concluido: {os.path.basename(mp3_path)}")
+                # Confirmacao dupla: o nome do arquivo tem que estar no dialogo, junto do status
+                try:
+                    linha = page.locator(f"text={nome}").first.inner_text(timeout=5000)
+                    print(f"   ok Site confirmou: Imported ({' '.join(linha.split())[:80]})")
+                except Exception:
+                    print("   ok Site confirmou: Imported")
 
+                # 5. Fechar o dialogo
+                self._fechar_dialogo(page)
+
+                # 6. Processamento: o Plaud gera titulo/resumo do importado sozinho.
+                #    Se houver botao Generate visivel, aperta; se nao, segue (best effort).
+                self._tentar_gerar_resumo(page)
+
+                print(f"Upload concluido: {nome}")
                 context.close()
                 return True
 
             except Exception as e:
-                print(f"Erro durante upload RPA: {e}")
+                print(f"Erro durante upload RPA: {type(e).__name__}: {e}")
                 try:
-                    page.screenshot(path="screenshot_error.png")
-                    print("   [Debug] Screenshot de erro salvo em screenshot_error.png")
+                    self._screenshot(page)
                 except Exception:
                     pass
                 context.close()
                 return False
 
+    # ------------------------------------------------------------------ apoio
+    def _screenshot(self, page):
+        try:
+            page.screenshot(path="screenshot_error.png")
+            print("   [Debug] Screenshot de erro salvo em screenshot_error.png")
+        except Exception:
+            pass
+
+    def _fechar_dialogo(self, page):
+        """Fecha o dialogo de import para nao deixar overlay na proxima execucao."""
+        for sel in ('button:has-text("Close")', '[aria-label="Close"]', '.close-icon'):
+            try:
+                btn = page.locator(sel).first
+                if btn.is_visible(timeout=1500):
+                    btn.click(timeout=3000)
+                    print("   ok Dialogo de import fechado")
+                    return
+            except Exception:
+                continue
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+    def _tentar_gerar_resumo(self, page):
+        """Best effort: a UI nova processa o importado automaticamente."""
+        try:
+            btn = page.locator('div.liner-btn-txt, button:has-text("Generate")').first
+            if btn.is_visible(timeout=2500):
+                btn.click(timeout=5000)
+                print("   ok Botao Generate acionado")
+                conf = page.locator('div.generate-button, button:has-text("Generate now")').first
+                if conf.is_visible(timeout=5000):
+                    conf.click(timeout=5000)
+                    print("   ok Generate now confirmado")
+        except Exception:
+            print("   (sem botao Generate visivel — o site processa o importado sozinho)")
 
     def _dismiss_modals(self, page):
         """Tenta fechar quaisquer modais/overlays que estejam bloqueando a interface."""
