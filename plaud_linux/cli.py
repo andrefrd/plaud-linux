@@ -56,9 +56,13 @@ class PlaudCLI:
             def do_upload():
                 success = self.uploader.upload(mp3_path)
                 if success:
-                    print("\n  Upload concluido com sucesso!")
+                    print("\n  Upload CONFIRMADO no Plaud.")
+                    if self.uploader.last_warning:
+                        print(f"  AVISO: {self.uploader.last_warning}")
                 else:
-                    print(f"\n  Falha no upload. MP3 salvo em: {mp3_path}")
+                    motivo = self.uploader.last_error or "falha no upload"
+                    print(f"\n  Upload NAO confirmado ({motivo}).")
+                    print(f"  MP3 preservado em: {mp3_path}")
                 mark_and_prune(self.recorder.recordings_dir, mp3_path, success)
                 print("  Pressione Enter para continuar...")
 

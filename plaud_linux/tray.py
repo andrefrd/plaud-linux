@@ -185,9 +185,15 @@ class _GTKTray(_IlhaMixin):
                 self._notify("📤 Plaud Linux", "Fazendo upload…")
                 success = self.uploader.upload(mp3_path)
                 if success:
-                    self._notify("✅ Plaud Linux", "Upload concluído!")
+                    self._notify("✅ Plaud Linux", "Upload confirmado no Plaud.")
+                    if self.uploader.last_warning:
+                        self._notify("⚠️ Plaud Linux",
+                                     f"Resumo: {self.uploader.last_warning}")
                 else:
-                    self._notify("⚠️ Plaud Linux", f"Falha no upload. MP3: {mp3_path}")
+                    motivo = self.uploader.last_error or "falha no upload"
+                    self._notify("⚠️ Plaud Linux",
+                                 f"Upload NÃO confirmado ({motivo}).\n"
+                                 f"O áudio continua em: {mp3_path}")
                 mark_and_prune(self.recorder.recordings_dir, mp3_path, success)
             else:
                 self._notify("❌ Plaud Linux", "Nenhum áudio gravado.")
@@ -378,9 +384,13 @@ class _PystrayTray(_IlhaMixin):
                 self._phase = "uploading"
                 success = self.uploader.upload(mp3_path)
                 if success:
-                    icon.notify("Upload concluído!", "Plaud Linux")
+                    icon.notify("Upload confirmado no Plaud.", "Plaud Linux")
+                    if self.uploader.last_warning:
+                        icon.notify(f"Resumo: {self.uploader.last_warning}", "Plaud Linux")
                 else:
-                    icon.notify(f"Falha no upload. MP3: {mp3_path}", "Plaud Linux")
+                    motivo = self.uploader.last_error or "falha no upload"
+                    icon.notify(f"Upload NÃO confirmado ({motivo}). "
+                                f"O áudio continua em: {mp3_path}", "Plaud Linux")
                 mark_and_prune(self.recorder.recordings_dir, mp3_path, success)
             else:
                 icon.notify("Erro: nenhum áudio gravado.", "Plaud Linux")

@@ -45,6 +45,10 @@ def _teto_imported(mp3_path: str) -> int:
 class PlaudUploader:
     def __init__(self, session_dir: str):
         self.session_dir = session_dir
+        # Resultado da última chamada. O chamador usa isto para decidir a
+        # mensagem: nunca anunciar envio sem confirmação do site.
+        self.last_error = None    # motivo da falha, quando upload() devolve False
+        self.last_warning = None  # aviso que não invalida o upload (ex.: resumo)
 
     def has_session(self) -> bool:
         """Verifica se já existe uma sessão salva."""
@@ -156,33 +160,45 @@ class PlaudUploader:
                 page.locator(SEL_FILE_INPUT).set_input_files(mp3_path)
                 print("   ok Arquivo inserido no input de upload")
 
-                # 4. Aguardar ate o dialogo marcar 'Imported' naquele arquivo
+                # 4. Confirmacao REAL: o nome do arquivo e o selo 'Imported'
+                #    precisam estar no MESMO bloco do dialogo. Antes, um
+                #    locator("text=Imported") solto na pagina inteira podia
+                #    casar com qualquer 'Imported' da biblioteca e anunciar
+                #    sucesso sem o arquivo ter subido.
                 print("   Aguardando confirmacao do site ('Imported')...")
                 teto = _teto_imported(mp3_path)
-                try:
-                    page.locator("text=Imported").first.wait_for(state="visible", timeout=teto)
-                except PlaywrightTimeout:
-                    print(f"   FALHOU: timeout de {teto // 1000}s esperando 'Imported' "
-                          f"— o site nao confirmou o upload.")
+                self.last_error = None
+                self.last_warning = None
+                if not self._esperar_confirmacao(page, nome, teto):
+                    self.last_error = (
+                        f"o site nao confirmou '{nome}' como importado em {teto // 1000}s"
+                    )
+                    print(f"   FALHOU: {self.last_error}.")
+                    print(f"   O audio continua no disco: {mp3_path}")
                     self._screenshot(page)
                     context.close()
                     return False
 
-                # Confirmacao dupla: o nome do arquivo tem que estar no dialogo, junto do status
-                try:
-                    linha = page.locator(f"text={nome}").first.inner_text(timeout=5000)
-                    print(f"   ok Site confirmou: Imported ({' '.join(linha.split())[:80]})")
-                except Exception:
-                    print("   ok Site confirmou: Imported")
-
-                # 5. Fechar o dialogo
+                print(f"   ok Site marcou '{nome}' como Imported")
                 self._fechar_dialogo(page)
 
-                # 6. Processamento: o Plaud gera titulo/resumo do importado sozinho.
-                #    Se houver botao Generate visivel, aperta; se nao, segue (best effort).
-                self._tentar_gerar_resumo(page)
+                # 5. Confirmacao final: o arquivo tem que aparecer na biblioteca.
+                #    'Imported' no dialogo so diz que o site aceitou o arquivo.
+                if not self._esta_na_biblioteca(page, nome):
+                    self.last_error = (
+                        "o site aceitou o arquivo mas ele nao apareceu na biblioteca"
+                    )
+                    print(f"   FALHOU: {self.last_error}.")
+                    print(f"   O audio continua no disco: {mp3_path}")
+                    self._screenshot(page)
+                    context.close()
+                    return False
 
-                print(f"Upload concluido: {nome}")
+                # 6. Resumo automatico: best effort e AVISO SEPARADO. Nunca
+                #    transforma um upload confirmado em falha.
+                self.last_warning = self._tentar_gerar_resumo(page)
+
+                print(f"Upload CONFIRMADO no Plaud: {nome}")
                 context.close()
                 return True
 
@@ -196,6 +212,73 @@ class PlaudUploader:
                 return False
 
     # ------------------------------------------------------------------ apoio
+    def _linha_confirmada(self, page, nome: str) -> bool:
+        """True só quando o nome do arquivo e o selo 'Imported' estão no mesmo bloco.
+
+        O seletor antigo (``text=Imported`` na página inteira) casava com
+        qualquer ocorrência do selo na biblioteca e dava sucesso falso.
+        """
+        return bool(page.evaluate(
+            """
+            ([nome, selo]) => {
+              const candidatos = [...document.querySelectorAll('div, li, tr, section')];
+              for (const el of candidatos) {
+                if (!el.textContent || !el.textContent.includes(nome)) continue;
+                let p = el, nivel = 0;
+                while (p && nivel < 3) {
+                  const tag = (p.tagName || '').toUpperCase();
+                  // body/html contêm a página inteira: casar ali é o falso positivo.
+                  if (tag === 'BODY' || tag === 'HTML') break;
+                  const t = p.textContent || '';
+                  if (t.includes(nome) && t.includes(selo)) return true;
+                  p = p.parentElement;
+                  nivel++;
+                }
+              }
+              return false;
+            }
+            """,
+            [nome, "Imported"],
+        ))
+
+    def _esperar_confirmacao(self, page, nome: str, teto_ms: int) -> bool:
+        """Polling até o diálogo marcar o arquivo como importado (ou estourar o teto)."""
+        fim = time.monotonic() + teto_ms / 1000.0
+        while time.monotonic() < fim:
+            try:
+                if self._linha_confirmada(page, nome):
+                    return True
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                break
+        return False
+
+    def _esta_na_biblioteca(self, page, nome: str, timeout_ms: int = 60000) -> bool:
+        """Recarrega a Library e exige o nome na lista.
+
+        É a única prova de que o áudio chegou ao Plaud — o 'Imported' do
+        diálogo só diz que o site aceitou o arquivo.
+        """
+        try:
+            page.goto(PLAUD_URL, wait_until="load", timeout=45000)
+        except Exception:
+            pass
+        fim = time.monotonic() + timeout_ms / 1000.0
+        while time.monotonic() < fim:
+            try:
+                if page.locator(f"text={nome}").count() > 0:
+                    return True
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(1000)
+            except Exception:
+                break
+        return False
+
     def _screenshot(self, page):
         try:
             page.screenshot(path="screenshot_error.png")
@@ -220,7 +303,11 @@ class PlaudUploader:
             pass
 
     def _tentar_gerar_resumo(self, page):
-        """Best effort: a UI nova processa o importado automaticamente."""
+        """Best effort: a UI nova processa o importado automaticamente.
+
+        Devolve uma string de aviso quando o botão existia e o clique falhou —
+        ou None quando não há nada a avisar. Nunca invalida o upload.
+        """
         try:
             btn = page.locator('div.liner-btn-txt, button:has-text("Generate")').first
             if btn.is_visible(timeout=2500):
@@ -230,8 +317,12 @@ class PlaudUploader:
                 if conf.is_visible(timeout=5000):
                     conf.click(timeout=5000)
                     print("   ok Generate now confirmado")
-        except Exception:
+                return None
             print("   (sem botao Generate visivel — o site processa o importado sozinho)")
+            return None
+        except Exception as e:
+            print(f"   AVISO: resumo automatico nao acionado ({type(e).__name__}: {e})")
+            return f"resumo automatico nao acionado ({type(e).__name__})"
 
     def _dismiss_modals(self, page):
         """Tenta fechar quaisquer modais/overlays que estejam bloqueando a interface."""
